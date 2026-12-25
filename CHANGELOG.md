@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+- Fix: a quest item that later quests of the same chain still need could be offered for deletion. Reported for the
+  Extra-Dimensional Ghost Revealer of the Tier 0.5 chain, which was offered after its first quest.
+  The addon now follows the quest chain: an item is only offered once no quest that follows one of its quests is
+  still ahead of you. When the last quest of a chain is handed in, leftovers of earlier quests are asked about then.
+- The Extra-Dimensional Ghost Revealer is on a built-in list and is never offered.
+- Your own Keep list: `/qit keep <item ID or shift-clicked link>` protects an item, `/qit keep` lists them,
+  `/qit unkeep <item>` removes one. Pressing Keep in the question puts the item on the same list.
+- `/qit check <item>` says whether an item would be offered and, if not, which quest is in the way.
+- If you deleted the Ghost Revealer: as reported by 64Poulpi, Mux Manascrambler in Gadgetzan hands out a new one.
+
 ## 0.2.2
 - QuestieDB is now a required dependency on CurseForge. The CurseForge app installs it with Quest Item Tip.
   QuestieDB is a separate addon; it does not come with Questie, and Questie is not needed.

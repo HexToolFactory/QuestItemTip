@@ -50,6 +50,8 @@ local STATE_ORDER = { log = 1, open = 2, done = 3, other = 4 }
 local db
 local lib                       -- LibQuestieDB, when usable
 local index = {}                -- [itemId] = { [questId] = role }
+local after = {}                -- [questId] = { [questId that follows it] = true }
+local chainKnown = false        -- QuestieDB answers the chain fields: without them nothing is offered for deletion
 local indexReady = false
 local build                     -- running build: { ids, pos, started, frames }
 local generation = 0            -- bumped whenever a cached tooltip result may be stale
@@ -111,6 +113,21 @@ local function Link(itemId, questId, role)
   if not known or ROLE[role].prio < ROLE[known].prio then quests[questId] = role end
 end
 
+-- `later` comes after `first` in a chain: its named successor, or a quest that lists it as a prerequisite.
+local function Follows(first, later)
+  if type(first) ~= "number" or type(later) ~= "number" then return end
+  first, later = math.abs(first), math.abs(later)
+  if first == 0 or later == 0 or first == later then return end
+  local set = after[first]
+  if not set then
+    set = {}
+    after[first] = set
+  end
+  set[later] = true
+end
+
+local CHAIN_KEYS = { "preQuestSingle", "preQuestGroup" }
+
 local function IndexQuest(questId)
   local objectives = lib.Quest.Get(questId, "objectives")
   if type(objectives) == "table" then
@@ -138,6 +155,16 @@ local function IndexQuest(questId)
   local startedBy = lib.Quest.Get(questId, "startedBy")
   if type(startedBy) == "table" and type(startedBy[3]) == "table" then
     for _, itemId in pairs(startedBy[3]) do Link(itemId, questId, "starts") end
+  end
+
+  if chainKnown then
+    Follows(questId, lib.Quest.Get(questId, "nextQuestInChain"))
+    for _, key in ipairs(CHAIN_KEYS) do
+      local before = lib.Quest.Get(questId, key)
+      if type(before) == "table" then
+        for _, earlier in pairs(before) do Follows(earlier, questId) end
+      end
+    end
   end
 end
 
@@ -184,7 +211,10 @@ local function StartBuild()
     db.diag.lastError = "quest list unavailable: " .. tostring(ids)
     return
   end
-  index, indexReady = {}, false
+  index, after, indexReady = {}, {}, false
+  chainKnown = ids[1] ~= nil and pcall(lib.Quest.Get, ids[1], "nextQuestInChain")
+    and pcall(lib.Quest.Get, ids[1], "preQuestSingle") and pcall(lib.Quest.Get, ids[1], "preQuestGroup") or false
+  db.diag.chainKnown = chainKnown
   build = { ids = ids, pos = 1, started = time(), frames = 0, errors = 0 }
   buildFrame:Show()
 end
@@ -524,7 +554,43 @@ end
 --   * no quest rewards it
 --   * every quest it belongs to is completed, or closed to this character (other faction or class), and at
 --     least one is completed. A quest in the log, a quest not started and a repeatable quest all block it.
+--   * no quest that follows one of those in its chain is still ahead of the character. The data names an item
+--     only where a quest hands it out or counts it; a tool that later quests of the chain need again is named
+--     nowhere there (reported 2026-12: the Ghost Revealer of the Tier 0.5 chain was offered after its first quest).
+--   * it is not on the list below, and the player has not marked it Keep
 local QUEST_ITEM_CLASS = (Enum and Enum.ItemClass and Enum.ItemClass.Questitem) or 12
+local CHAIN_CAP = 400           -- quests walked along a chain; a longer one counts as still open
+
+-- Never offered, whatever the data says.
+local PROTECTED = {
+  [22115] = true,               -- Extra-Dimensional Ghost Revealer: needed again and again through the Tier 0.5 chain
+}
+
+-- Walks everything that follows the quests in `roles`. `visit(questId)` stops the walk by returning a value,
+-- which is returned. Returns true when the chain is longer than CHAIN_CAP.
+local function WalkChain(roles, visit)
+  local seen, todo, count = {}, {}, 0
+  for questId in pairs(roles) do
+    seen[questId] = true
+    todo[#todo + 1] = questId
+  end
+  while #todo > 0 do
+    local later = after[table.remove(todo)]
+    if later then
+      for nextId in pairs(later) do
+        if not seen[nextId] then
+          seen[nextId] = true
+          count = count + 1
+          if count > CHAIN_CAP then return true end
+          local found = visit(nextId)
+          if found then return found end
+          todo[#todo + 1] = nextId
+        end
+      end
+    end
+  end
+  return nil
+end
 local askQueue, asking = {}, nil
 local prompt
 
@@ -536,22 +602,31 @@ local function ItemInfo(itemId)
   return { name = name, link = PlainString(link), icon = not IsSecret(icon) and icon or nil, classId = PlainNumber(classId) }
 end
 
--- Returns the quests the item belongs to and one completed quest among them, or nil when it may still be needed.
+-- Returns the quests the item belongs to and one completed quest among them. When it may still be needed:
+-- nil, the reason ("index", "class", "protected", "reward", "quest", "chain", "long", "none") and the quest in the way.
 local function Leftover(itemId)
-  if not lib or not indexReady then return nil end
+  if not lib or not indexReady or not chainKnown then return nil, "index" end
   local info = ItemInfo(itemId)
-  if not info or info.classId ~= QUEST_ITEM_CLASS then return nil end
+  if not info or info.classId ~= QUEST_ITEM_CLASS then return nil, "class" end
+  if PROTECTED[itemId] then return nil, "protected" end
   local rewards = ItemField(itemId, "questRewards")
-  if type(rewards) == "table" and next(rewards) ~= nil then return nil end
+  if type(rewards) == "table" and next(rewards) ~= nil then return nil, "reward" end
 
   local roles, _, log = Collect(itemId, false)
   local doneQuest
   for questId in pairs(roles) do
     local state = QuestState(questId, log)
-    if state == "log" or state == "open" then return nil end
+    if state == "log" or state == "open" then return nil, "quest", questId end
     if state == "done" then doneQuest = doneQuest or questId end
   end
-  if not doneQuest then return nil end
+  if not doneQuest then return nil, "none" end
+
+  local ahead = WalkChain(roles, function(questId)
+    local state = QuestState(questId, log)
+    if state == "log" or state == "open" then return questId end
+  end)
+  if ahead == true then return nil, "long" end
+  if ahead then return nil, "chain", ahead end
   return roles, doneQuest, info
 end
 
@@ -729,7 +804,9 @@ local function CheckLeftovers(questId)
     if not seen[pos.id] then
       seen[pos.id] = true
       local ok, roles = pcall(Leftover, pos.id)
-      if ok and roles and (questId == nil or roles[questId]) then
+      -- after a hand-in: items of that quest, and items of earlier quests whose chain that quest closed
+      if ok and roles and (questId == nil or roles[questId]
+        or WalkChain(roles, function(later) return later == questId end)) then
         if db.keep[pos.id] then
           kept = kept + 1
         else
@@ -764,9 +841,9 @@ local function Status()
     OnOff(db.showDone), OnOff(db.showOther), OnOff(db.showRewards), OnOff(db.showIds), db.maxLines))
   local keptCount = 0
   for _ in pairs(db.keep) do keptCount = keptCount + 1 end
-  Print(("ask to delete leftover quest items %s, %d items marked Keep"):format(OnOff(db.askDelete), keptCount))
+  Print(("ask to delete leftover quest items %s, Keep list: %d"):format(OnOff(db.askDelete), keptCount))
   Print("/qit on | off | done | other | rewards | ids | max <n> | item <id or link> | rebuild")
-  Print("/qit ask | cleanup | forget")
+  Print("/qit ask | cleanup | keep [item] | unkeep <item> | check <item> | forget")
 end
 
 local function Toggle(key, what)
@@ -775,8 +852,60 @@ local function Toggle(key, what)
   Print(("%s %s"):format(what, OnOff(db[key])))
 end
 
+local function ParseItem(rest)
+  return tonumber(rest:match("item:(%d+)") or rest:match("(%d+)"))
+end
+
+local function ItemLabel(itemId)
+  local info = ItemInfo(itemId)
+  return info and (info.link or info.name) or ItemName(itemId) or ("item " .. itemId)
+end
+
+-- /qit keep: the player's own list of quest items that are never offered
+local function Keep(rest, on)
+  local itemId = ParseItem(rest)
+  if itemId then
+    db.keep[itemId] = on or nil
+    Print(on and ("keeping %s: never offered for deletion"):format(ItemLabel(itemId))
+      or ("%s is off your Keep list"):format(ItemLabel(itemId)))
+    return
+  end
+  if not on then Print("usage: /qit unkeep <item ID or shift-clicked link>") return end
+  local ids = {}
+  for id in pairs(db.keep) do ids[#ids + 1] = id end
+  table.sort(ids)
+  if #ids == 0 then Print("Keep list is empty. Add: /qit keep <item ID or shift-clicked link>") return end
+  Print(("your Keep list (%d):"):format(#ids))
+  for i = 1, math.min(#ids, 30) do print(("   %s (%d)"):format(ItemLabel(ids[i]), ids[i])) end
+  if #ids > 30 then print(("   and %d more"):format(#ids - 30)) end
+end
+
+local WHY = {
+  index = "the quest index is not ready",
+  class = "not a quest item for the game",
+  protected = "on the built-in keep list",
+  reward = "a quest rewards it",
+  none = "none of its quests is completed",
+  long = "its quest chain is too long to check",
+}
+
+-- /qit check: would this item be offered, and if not, what is in the way
+local function CheckItem(rest)
+  local itemId = ParseItem(rest)
+  if not itemId then Print("usage: /qit check <item ID or shift-clicked link>") return end
+  local label = ItemLabel(itemId)
+  if db.keep[itemId] then Print(("%s: kept, it is on your Keep list"):format(label)) return end
+  local ok, roles, reason, questId = pcall(Leftover, itemId)
+  if not ok then Print(("%s: check failed"):format(label)) return end
+  if roles then Print(("%s: left over, would be offered for deletion"):format(label)) return end
+  local why = WHY[reason]
+  if reason == "quest" then why = ("needed for %s"):format(QuestTitle(questId, Log())) end
+  if reason == "chain" then why = ("its chain goes on: %s"):format(QuestTitle(questId, Log())) end
+  Print(("%s: kept, %s"):format(label, why or "unknown"))
+end
+
 local function ShowItem(rest)
-  local itemId = tonumber(rest:match("item:(%d+)") or rest:match("(%d+)"))
+  local itemId = ParseItem(rest)
   if not itemId then Print("usage: /qit item <item ID or shift-clicked link>") return end
   local lines = LinesFor(itemId)
   Print(("%s (%d): %d quest lines"):format(ItemName(itemId) or "item", itemId, #lines))
@@ -821,15 +950,23 @@ SlashCmdList.QUESTITEMTIP = function(msg)
       Print("QuestieDB not found: without it the addon cannot tell that an item is no longer needed.")
     elseif not indexReady then
       Print("the quest index is still being built, try again in a moment.")
+    elseif not chainKnown then
+      Print("this QuestieDB has no quest chain data, so nothing is offered. Update QuestieDB.")
     elseif not db.askDelete then
       Print("the question is switched off, turn it on with /qit ask first.")
     else
       local queued, kept = CheckLeftovers(nil)
-      Print(("%d leftover quest items found%s"):format(queued, kept > 0 and (", " .. kept .. " more are marked Keep (/qit forget)") or ""))
+      Print(("%d leftover quest items found%s"):format(queued, kept > 0 and (", " .. kept .. " more on your Keep list (/qit keep)") or ""))
     end
+  elseif command == "keep" then
+    Keep(rest, true)
+  elseif command == "unkeep" then
+    Keep(rest, false)
+  elseif command == "check" then
+    CheckItem(rest)
   elseif command == "forget" then
     db.keep = {}
-    Print("forgot all Keep answers")
+    Print("Keep list cleared")
   elseif command == "item" then
     ShowItem(rest)
   elseif command == "rebuild" then
